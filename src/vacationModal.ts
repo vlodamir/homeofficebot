@@ -12,6 +12,8 @@ import { renderVacationTimeline, VacationProfile } from "./vacationTimeline";
 const callbackId = "show_all_modal";
 const monthPattern = /^\d{4}-(0[1-9]|1[0-2])$/;
 const imageRetryDelay = 1000;
+const profileTtlMs = 5 * 60_000;
+const maxProfiles = 256;
 
 type SlackImageReference = NonNullable<types.SlackFileImageObject["slack_file"]>;
 
@@ -146,26 +148,53 @@ export function registerVacationModal(
   const files = slackVacationImageFiles(app.client.files);
   const cache = new VacationImageCache(files, cachePrefix && `${cachePrefix}.vacation-images.json`);
   const avatars = new VacationAvatarCache(cachePrefix && `${cachePrefix}.vacation-avatars`);
+  const recentProfiles = new Map<string, { expiresAt: number; result: Promise<VacationProfile> }>();
 
-  async function showMonth(viewId: string, hash: string, metadata: VacationViewMetadata, today: string) {
+  function lookupProfile(workspace: string, userId: string): Promise<VacationProfile> {
+    const key = `${workspace}:${userId}`;
+    const cached = recentProfiles.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.result;
+    recentProfiles.delete(key);
+    if (recentProfiles.size >= maxProfiles) recentProfiles.delete(recentProfiles.keys().next().value!);
+
+    const result = getProfile(userId);
+    recentProfiles.set(key, { result, expiresAt: Date.now() + profileTtlMs });
+    const forget = () => {
+      if (recentProfiles.get(key)?.result === result) recentProfiles.delete(key);
+    };
+    // The Slack resolver falls back to the user ID on transient errors.
+    result.then((profile) => { if (profile.name === userId) forget(); }, forget);
+    return result;
+  }
+
+  async function loadMonth(metadata: VacationViewMetadata, today: string) {
     const start = `${metadata.month}-01`;
     const end = `${shiftVacationMonth(metadata.month, 1)}-01`;
     const entries = stateStore.getVacationsInRange(start, end);
     const month = buildVacationMonth(metadata.month, today, entries);
     const profileLookupStartedAt = performance.now();
     const profiles = new Map(await Promise.all(month.employees.map(async ({ userId }) =>
-      [userId, await getProfile(userId)] as const,
+      [userId, await lookupProfile(metadata.workspace, userId)] as const,
     )));
-    let file: VacationSlackImage | undefined;
     if (month.employees.length > 0) {
       logger.info("Vacation timeline profile timings", {
         month: month.month,
         profileCount: month.employees.length,
         profileLookupMs: Math.round(performance.now() - profileLookupStartedAt),
       });
+    }
+    return { month, profiles };
+  }
+
+  async function showMonth(
+    viewId: string, hash: string, metadata: VacationViewMetadata,
+    { month, profiles }: Awaited<ReturnType<typeof loadMonth>>,
+  ) {
+    let file: VacationSlackImage | undefined;
+    if (month.employees.length > 0) {
       try {
         const key = vacationImageKey(metadata.workspace, botUserId, month, profiles);
-        file = await cache.get(key, month.month, () => renderVacationTimeline(month, profiles, avatars));
+        file = await cache.get(key, month.month, (markPartial) => renderVacationTimeline(month, profiles, avatars, markPartial));
       } catch (error) {
         logger.warn("Could not prepare the vacation timeline image", { slackError: slackErrorCode(error) });
       }
@@ -184,9 +213,13 @@ export function registerVacationModal(
       let failure = error;
       if (file && isSlackFileReferenceRejected(error)) {
         try {
-          await delay(imageRetryDelay);
-          // Try the other private reference when Slack has finished indexing the upload.
-          const refreshed = file.privateUrl ? undefined : await files.getReference(file.id).catch(() => undefined);
+          // Metadata can become available while Slack processes the first update.
+          const refresh = () => files.getReference(file.id).catch(() => undefined);
+          let refreshed = file.privateUrl ? undefined : await refresh();
+          if (!refreshed?.privateUrl) {
+            await delay(imageRetryDelay);
+            if (!file.privateUrl) refreshed = await refresh();
+          }
           await update(refreshed?.privateUrl ? { url: refreshed.privateUrl } : { id: file.id });
           return;
         } catch (retryError) {
@@ -208,8 +241,11 @@ export function registerVacationModal(
       workspace: body.team?.id ?? body.user.team_id ?? body.api_app_id,
     };
     try {
-      const { view } = await app.client.views.open({ trigger_id: body.trigger_id, view: loadingView(metadata) });
-      if (view?.id && view.hash) await showMonth(view.id, view.hash, metadata, today);
+      const [{ view }, data] = await Promise.all([
+        app.client.views.open({ trigger_id: body.trigger_id, view: loadingView(metadata) }),
+        loadMonth(metadata, today),
+      ]);
+      if (view?.id && view.hash) await showMonth(view.id, view.hash, metadata, data);
     } catch (error) {
       if (!isStaleView(error)) logger.warn("Could not open the vacation modal", { slackError: slackErrorCode(error) });
     }
@@ -226,12 +262,15 @@ export function registerVacationModal(
         ? today.slice(0, 7)
         : shiftVacationMonth(metadata.month, action.action_id === "vacation_month_previous" ? -1 : 1);
       const selection = { ...metadata, month };
-      const { view } = await app.client.views.update({
-        view_id: body.view.id,
-        hash: body.view.hash,
-        view: loadingView(selection),
-      });
-      if (view?.hash) await showMonth(body.view.id, view.hash, selection, today);
+      const [{ view }, data] = await Promise.all([
+        app.client.views.update({
+          view_id: body.view.id,
+          hash: body.view.hash,
+          view: loadingView(selection),
+        }),
+        loadMonth(selection, today),
+      ]);
+      if (view?.hash) await showMonth(body.view.id, view.hash, selection, data);
     } catch (error) {
       if (!isStaleView(error)) logger.warn("Could not change the vacation month", { slackError: slackErrorCode(error) });
     }

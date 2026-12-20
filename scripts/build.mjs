@@ -5,6 +5,7 @@ const targets = new Map([
   ["bot", ["src/index.ts", "dist/index.js"]],
   ["send-now", ["src/sendNow.ts", "dist/sendNow.js"]],
   ["test", ["tests/run-tests.ts", "dist-test/run-tests.js"]],
+  ["benchmark", ["tests/benchmarkVacation.ts", "dist-test/benchmarkVacation.js"]],
 ]);
 
 const target = process.argv[2] ?? "bot";

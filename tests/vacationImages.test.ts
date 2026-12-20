@@ -15,8 +15,12 @@ test("the image cache deduplicates concurrent requests, survives restart, and re
   const path = join(folder, "images.json");
   const activeFiles = new Set<string>();
   let uploadCount = 0;
+  let lookups = 0;
   const files = {
-    getReference: async (id: string) => activeFiles.has(id) ? { id } : undefined,
+    getReference: async (id: string) => {
+      lookups++;
+      return activeFiles.has(id) ? { id } : undefined;
+    },
     upload: async () => {
       const id = `F${++uploadCount}`;
       activeFiles.add(id);
@@ -29,6 +33,7 @@ test("the image cache deduplicates concurrent requests, survives restart, and re
   assert.deepEqual(await Promise.all([
     cache.get("key", "2026-11", render), cache.get("key", "2026-11", render),
   ]), [{ id: "F1" }, { id: "F1" }]);
+  assert.equal(lookups, 1);
 
   const restarted = new VacationImageCache(files, path);
   assert.deepEqual(await restarted.get("key", "2026-11", render), { id: "F1" });
@@ -37,24 +42,74 @@ test("the image cache deduplicates concurrent requests, survives restart, and re
   assert.equal(uploadCount, 2);
 });
 
-test("the image cache caps uploads and cleans up expired files", async () => {
+test("a stalled upload does not block another month and failed jobs can be retried", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let fail = true;
+  const cache = new VacationImageCache({
+    getReference: async (id) => ({ id }),
+    upload: async (month) => {
+      if (month === "2026-11" && fail) {
+        await blocked;
+        throw new Error("upload failed");
+      }
+      return month;
+    },
+    remove: async () => {},
+  });
+  const first = cache.get("a", "2026-11", async () => png);
+  assert.equal(cache.get("a", "2026-11", async () => png), first);
+  const failed = assert.rejects(first, /upload failed/);
+  try {
+    assert.deepEqual(await cache.get("b", "2026-12", async () => png), { id: "2026-12" });
+  } finally {
+    release();
+  }
+  await failed;
+  fail = false;
+  assert.deepEqual(await cache.get("a", "2026-11", async () => png), { id: "2026-11" });
+});
+
+test("timelines using initials for slow photos are refreshed early", async () => {
+  let now = 0;
+  let uploads = 0;
+  const cache = new VacationImageCache({
+    getReference: async (id) => ({ id }),
+    upload: async () => String(++uploads),
+    remove: async () => {},
+  }, undefined, () => now);
+  await cache.get("key", "2026-11", async (markPartial) => { markPartial(); return png; });
+  now += 60_000;
+  assert.equal((await cache.get("key", "2026-11", async () => png)).id, "2");
+  now += 60_000;
+  assert.equal((await cache.get("key", "2026-11", async () => png)).id, "2");
+});
+
+test("parallel uploads respect the cache limit, survive restart and clean up expired files", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "vacation-images-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "images.json");
   const activeFiles = new Set<string>();
   let uploadCount = 0;
   let now = 0;
-  const cache = new VacationImageCache({
+  const createCache = () => new VacationImageCache({
     getReference: async (id) => activeFiles.has(id) ? { id } : undefined,
     upload: async () => {
       const id = `F${++uploadCount}`;
       activeFiles.add(id);
+      assert.ok(activeFiles.size <= 24);
       return id;
     },
     remove: async (id) => { activeFiles.delete(id); },
-  }, undefined, () => now);
-  for (let index = 0; index < 27; index++) await cache.get(String(index), "2026-11", async () => png);
+  }, path, () => now);
+  const cache = createCache();
+  await Promise.all(Array.from({ length: 27 }, (_, index) => cache.get(String(index), "2026-11", async () => png)));
   assert.equal(activeFiles.size, 24);
   assert.ok(!activeFiles.has("F1"));
+  const restarted = createCache();
+  assert.deepEqual(await restarted.get("26", "2026-11", async () => png), { id: "F27" });
   now += 24 * 60 * 60 * 1000;
-  assert.deepEqual(await cache.get("26", "2026-11", async () => png), { id: "F28" });
+  assert.deepEqual(await restarted.get("26", "2026-11", async () => png), { id: "F28" });
   assert.deepEqual([...activeFiles], ["F28"]);
 });
 

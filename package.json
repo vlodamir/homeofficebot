@@ -5,6 +5,7 @@
   "description": "Slack bot for daily home office voting",
   "main": "dist/index.js",
   "scripts": {
+    "benchmark:vacation": "node scripts/build.mjs benchmark && node dist-test/benchmarkVacation.js",
     "build": "npm run typecheck && node scripts/build.mjs",
     "dev": "node scripts/build.mjs && node dist/index.js -- --config config.yaml",
     "send-now": "node scripts/build.mjs send-now && node dist/sendNow.js -- --config config.yaml",
@@ -19,6 +20,7 @@
     "@resvg/resvg-wasm": "^2.6.2",
     "@slack/bolt": "^4.5.0",
     "node-cron": "^4.2.1",
+    "p-queue": "^6.6.2",
     "yaml": "^2.4.1"
   },
   "devDependencies": {

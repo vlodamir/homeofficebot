@@ -116,6 +116,10 @@ Pokud aplikaci už používáš, přidej botovi oprávnění `files:write` a `fi
 
 Bot ukládá evidenci obrázků a mezipaměť profilových fotek vedle databáze SQLite. Uchovává až 24 soukromých obrázků ve Slacku a při použití mezipaměti odstraňuje ty, kterým vypršela platnost. Ukládá také až 128 profilových fotek po dobu nejvýše sedmi dnů. Fotku obnoví, když se změní její adresa.
 
+Při vykreslování kalendáře čeká bot na fotky nejvýše 75 ms. U pomalejších fotek zatím zobrazí iniciály a stahování dokončí na pozadí. Při dalším otevření po minutě obrázek znovu připraví. Jména a adresy fotek si pro kalendář pamatuje pět minut. Při každém otevření načte aktuální termíny dovolených a před opětovným použitím souboru ověří jeho přístupnost ve Slacku.
+
+Příkaz `npm run benchmark:vacation` změří dobu přípravy PNG pro deset lidí. Porovná nový obrázek, opakované vykreslení a simulaci jedné pomalé fotky (1,5 s). Test běží lokálně bez připojení ke Slacku a nezahrnuje dobu nahrávání souboru.
+
 ## Nasazení
 
 Na počítači, kde aplikaci sestavuješ, spusť `npm ci` a `npm run build`. Potom zkopíruj `dist/index.js` na server. Ověř, že služba bota používá Node.js 22.13.0 nebo novější a má právo zapisovat do adresáře databáze na trvalém úložišti. Bota spusť příkazem `node index.js --config /path/to/config.yaml`.

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getLocalDateInTimeZone } from "../src/date";
 import { PlannedOutOfOffice } from "../src/types";
+import { VacationAvatarCache } from "../src/vacationAvatars";
 import { buildVacationMonth, shiftVacationMonth } from "../src/vacationMonth";
 import { renderVacationTimeline } from "../src/vacationTimeline";
 
@@ -93,4 +94,28 @@ test("the renderer embeds an available Slack profile avatar", async (context) =>
   const withInitials = await renderVacationTimeline(model, new Map([["U1", { name: "Jana" }]]));
   assert.equal(fetchMock.mock.callCount(), 1);
   assert.ok(!withAvatar.equals(withInitials));
+});
+
+test("slow photos fall back to initials and a late photo replaces the cached PNG", async (context) => {
+  const avatars = new VacationAvatarCache();
+  const model = buildVacationMonth("2026-11", "2026-11-26", [vacation("U1", "2026-11-22")]);
+  const profiles = new Map([["U1", { name: "Jana", avatarUrl: "https://avatars.slack-edge.com/photo.png" }]]);
+  const initials = await renderVacationTimeline(model, new Map([["U1", { name: "Jana" }]]));
+  let finish!: (value: string) => void;
+  const photo = new Promise<string>((resolve) => { finish = resolve; });
+  context.mock.method(avatars, "get", () => photo);
+  let partial = 0;
+  const render = () => renderVacationTimeline(model, profiles, avatars, () => { partial++; });
+  const fallback = await render();
+  assert.equal(partial, 1);
+  assert.deepEqual(fallback, initials);
+  finish("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGPQDt4IRAwQCgAfGgS9zSS7UQAAAABJRU5ErkJggg==");
+  const complete = await render();
+  assert.equal(partial, 1);
+  assert.ok(!complete.equals(initials));
+  const copy = Buffer.from(complete);
+  complete.fill(0);
+  assert.deepEqual(await render(), copy);
+  model.today = 27;
+  assert.ok(!(await render()).equals(copy));
 });

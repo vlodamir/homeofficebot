@@ -51,6 +51,22 @@ const rendererOptions = {
   font: { fontBuffers: [regularFont, boldFont], defaultFontFamily: "DejaVu Sans" },
 };
 let rendererReady: Promise<void> | undefined;
+const avatarBudgetMs = 75;
+const maxPngCacheBytes = 8 * 1024 * 1024;
+const rendered = new Map<string, Buffer>();
+let renderedBytes = 0;
+
+// Keep recent PNGs for retries, expired Slack files and re-uploads after deletion.
+function rememberPng(key: string, png: Buffer): void {
+  if (png.length > maxPngCacheBytes || rendered.has(key)) return;
+  for (const [oldKey, oldPng] of rendered) {
+    if (renderedBytes + png.length <= maxPngCacheBytes) break;
+    rendered.delete(oldKey);
+    renderedBytes -= oldPng.length;
+  }
+  rendered.set(key, Buffer.from(png));
+  renderedBytes += png.length;
+}
 
 function escapeXml(value: string): string {
   return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, "")
@@ -103,26 +119,39 @@ export async function renderVacationTimeline(
   month: VacationMonth,
   profiles: ReadonlyMap<string, VacationProfile>,
   avatars = new VacationAvatarCache(),
+  markPartial?: () => void,
 ): Promise<Buffer> {
   const { width, padding, nameWidth, rowHeight, headerHeight, histogramHeight, legendGap, fonts } = style;
   const nameLabelWidth = nameWidth - 47;
   const avatarLookupStartedAt = performance.now();
   let avatarLookupFinishedAt = avatarLookupStartedAt;
   const avatarDownloads: number[] = [];
+  // Share one deadline across the rows. Late downloads still warm the avatar cache.
+  let partial = false;
+  let deadline: NodeJS.Timeout | undefined;
+  const timeout = new Promise<undefined>((resolve) => {
+    deadline = setTimeout(() => {
+      partial = true;
+      resolve(undefined);
+    }, avatarBudgetMs);
+  });
   const employeeProfiles = Promise.all(month.employees.map(async (employee) => {
     const profile = profiles.get(employee.userId);
     const name = (profile?.name || employee.userId).replace(/\s+/g, " ").trim();
     const colorIndex = createHash("sha256").update(employee.userId).digest().readUInt32BE() % style.employees.length;
-    const avatar = await avatars.get(profile?.avatarUrl, (durationMs) => avatarDownloads.push(durationMs));
+    const download = avatars.get(profile?.avatarUrl, (durationMs) => avatarDownloads.push(durationMs));
+    const avatar = await Promise.race([download, timeout]);
     return { ...employee, name, color: style.employees[colorIndex], avatar };
-  })).then((employees) => {
+  })).finally(() => clearTimeout(deadline)).then((employees) => {
     avatarLookupFinishedAt = performance.now();
+    if (partial) markPartial?.();
     if (employees.length > 0) {
       logger.info("Vacation timeline avatar timings", {
         month: month.month,
         avatarLookupMs: Math.round(avatarLookupFinishedAt - avatarLookupStartedAt),
         avatarDownloadAttempts: avatarDownloads.length,
         slowestAvatarDownloadMs: Math.round(Math.max(0, ...avatarDownloads)),
+        partial,
       });
     }
     return employees;
@@ -130,6 +159,9 @@ export async function renderVacationTimeline(
   const [employees] = await Promise.all([employeeProfiles, rendererReady ??= initWasm(rendererWasm)]);
   const layoutStartedAt = performance.now();
   employees.sort((left, right) => left.name.localeCompare(right.name, "cs") || left.userId.localeCompare(right.userId));
+  const key = createHash("sha256").update(JSON.stringify([month.label, month.today, month.days, employees])).digest("hex");
+  const cached = rendered.get(key);
+  if (cached) return Buffer.from(cached);
   const employeeRows = employees.map((employee) => {
     const nameLines = employeeNameLines(employee.name);
     return { ...employee, nameLines, nameSize: fittedNameSize(nameLines, nameLabelWidth) };
@@ -236,6 +268,7 @@ export async function renderVacationTimeline(
     renderer.free();
   }
   const png = await encoding;
+  rememberPng(key, png);
   logger.info("Vacation timeline renderer timings", {
     month: month.month,
     wasmWaitMs: Math.round(layoutStartedAt - avatarLookupFinishedAt),

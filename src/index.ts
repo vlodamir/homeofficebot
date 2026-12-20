@@ -5,6 +5,8 @@ import { createSlackApp, registerGlobalErrorHandler, registerButtonHandlers, reg
 import { StateStore } from "./state";
 import { getLocalDateInTimeZone } from "./date";
 import { AppConfig, RuntimeContext } from "./types";
+import { buildVacationMonth } from "./vacationMonth";
+import { renderVacationTimeline } from "./vacationTimeline";
 import { App } from "@slack/bolt";
 
 async function runStartupCatchUp(app: App, config: AppConfig, stateStore: StateStore, runtime: RuntimeContext): Promise<void> {
@@ -28,6 +30,11 @@ async function main(): Promise<void> {
 
   const app = createSlackApp(config);
   registerGlobalErrorHandler(app);
+
+  // Compile and exercise the WASM renderer during Slack startup, without network I/O.
+  const today = getLocalDateInTimeZone(new Date(), config.timezone).isoDate;
+  void renderVacationTimeline(buildVacationMonth(today.slice(0, 7), today, []), new Map())
+    .catch(() => logger.warn("Could not warm up the vacation timeline renderer"));
 
   const botUserId = await resolveBotUserId(app);
   const runtime = { botUserId };

@@ -41,6 +41,7 @@ function testSlack(entries: PlannedOutOfOffice[], options: {
   rejectUpload?: boolean;
   rejectImage?: boolean;
   delayFileMetadata?: boolean;
+  getProfile?: (userId: string) => Promise<{ name: string }>;
   stateStore?: StateStore;
   vacationCachePrefix?: string;
 } = {}) {
@@ -104,7 +105,8 @@ function testSlack(entries: PlannedOutOfOffice[], options: {
     registerPlannedOOOHandlers(slack, options.stateStore, runtime, timezone);
     registerAdminHandlers(slack, options.stateStore, runtime, timezone, ["U1"]);
   } else {
-    registerVacationModal(slack, { getVacationsInRange: () => entries }, timezone, "B1", async () => ({ name: "Jana" }));
+    registerVacationModal(slack, { getVacationsInRange: () => entries }, timezone, "B1",
+      options.getProfile ?? (async () => ({ name: "Jana" })));
   }
 
   async function click(actionId: string, view?: ActionRequest["body"]["view"]) {
@@ -133,7 +135,7 @@ function testSlack(entries: PlannedOutOfOffice[], options: {
       respond: async () => assert.fail("Expected the command to open a modal"),
     });
   }
-  return { click, command, sourceView, events, opened, updates };
+  return { click, command, sourceView, events, opened, updates, get fileLookups() { return fileLookups; } };
 }
 
 function todayVacation(): PlannedOutOfOffice {
@@ -182,6 +184,25 @@ test("Slack file validation errors retry with refreshed private metadata in the 
     return image.slack_file;
   });
   assert.deepEqual(references, [{ id: "F1" }, { url: privateUrl }]);
+});
+
+test("reopening a month reuses profiles but validates file privacy and refreshes changed names", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  let lookups = 0;
+  const slack = testSlack([todayVacation()], {
+    getProfile: async () => ({ name: ++lookups === 1 ? "Jana" : "Jana Nová" }),
+  });
+  await slack.click("show_all_in_office");
+  await slack.click("show_all_in_office");
+  assert.equal(lookups, 1);
+  assert.equal(slack.fileLookups, 2);
+  assert.equal(slack.events.filter((event) => event === "allocate").length, 1);
+  now += 5 * 60_000;
+  await slack.click("show_all_in_office");
+  assert.equal(lookups, 2);
+  assert.equal(slack.events.filter((event) => event === "allocate").length, 2);
+  assert.match(JSON.stringify(slack.updates.at(-1)), /Jana Nová/);
 });
 
 test("navigation updates the same modal and stale clicks cannot overwrite a newer view", async () => {

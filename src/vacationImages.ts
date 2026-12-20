@@ -3,12 +3,15 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { webApi } from "@slack/bolt";
+import PQueue from "p-queue";
 import { logger } from "./logger";
 import { VacationMonth } from "./vacationMonth";
 import { VACATION_TIMELINE_VERSION, VacationProfile } from "./vacationTimeline";
 
 const CACHE_CAPACITY = 24;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PARTIAL_IMAGE_TTL_MS = 60_000;
+type RenderImage = (markPartial: () => void) => Promise<Buffer>;
 
 export function vacationImageKey(
   workspace: string,
@@ -117,7 +120,11 @@ interface CachedImage {
 export class VacationImageCache {
   private entries = new Map<string, CachedImage>();
   private loaded = false;
-  private queue = Promise.resolve();
+  private readonly inFlight = new Map<string, Promise<VacationSlackImage>>();
+  private readonly jobs = new PQueue({ concurrency: 3 });
+  private readonly changes = new PQueue({ concurrency: 1 });
+  private readonly active = new Set<string>();
+  private reserved = 0;
 
   constructor(
     private readonly files: VacationImageFiles,
@@ -125,10 +132,19 @@ export class VacationImageCache {
     private readonly now = Date.now,
   ) {}
 
-  get(key: string, month: string, render: () => Promise<Buffer>): Promise<VacationSlackImage> {
-    // Serialize cache changes so concurrent requests for the same image only upload once.
-    const result = this.queue.then(() => this.getFile(key, month, render));
-    this.queue = result.then(() => {}, () => {});
+  get(key: string, month: string, render: RenderImage): Promise<VacationSlackImage> {
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    const result = this.jobs.add(async () => {
+      this.active.add(key);
+      try {
+        return await this.getFile(key, month, render);
+      } finally {
+        this.active.delete(key);
+        this.inFlight.delete(key);
+      }
+    });
+    this.inFlight.set(key, result);
     return result;
   }
 
@@ -153,40 +169,77 @@ export class VacationImageCache {
     await rename(temporaryPath, this.path);
   }
 
-  private async remove(key: string, image: CachedImage): Promise<void> {
-    await this.files.remove(image.fileId);
-    this.entries.delete(key);
-    await this.save();
+  private async lookup(key: string): Promise<CachedImage | undefined> {
+    await this.load();
+    const now = this.now();
+    const expired = [...this.entries].filter(([id, image]) =>
+      image.expiresAt <= now && (id === key || !this.active.has(id)),
+    );
+    if (expired.length) {
+      await Promise.all(expired.map(async ([id, image]) => {
+        try {
+          await this.files.remove(image.fileId);
+          this.entries.delete(id);
+        } catch {
+          logger.warn("Could not remove an expired vacation image");
+        }
+      }));
+      await this.save();
+    }
+    return this.entries.get(key);
   }
 
-  private async getFile(key: string, month: string, render: () => Promise<Buffer>): Promise<VacationSlackImage> {
-    await this.load();
-    for (const [expiredKey, image] of this.entries) {
-      if (image.expiresAt > this.now()) continue;
-      await this.remove(expiredKey, image).catch(() => logger.warn("Could not remove an expired vacation image"));
+  // Account for uploads that have started but do not yet have a file ID.
+  private async reserve(key: string): Promise<void> {
+    const before = this.entries.size;
+    const stale = this.entries.get(key);
+    if (stale) await this.files.remove(stale.fileId);
+    this.entries.delete(key);
+    while (this.entries.size + this.reserved >= CACHE_CAPACITY) {
+      const oldest = [...this.entries].find(([id]) => !this.active.has(id));
+      if (!oldest) throw new Error("No vacation image can be evicted");
+      await this.files.remove(oldest[1].fileId);
+      this.entries.delete(oldest[0]);
     }
+    if (this.entries.size !== before) await this.save();
+    this.reserved++;
+  }
 
-    const cached = this.entries.get(key);
+  private async record(key: string, image: CachedImage): Promise<void> {
+    this.reserved--;
+    this.entries.set(key, image);
+    try {
+      await this.save();
+    } catch (error) {
+      this.entries.delete(key);
+      throw error;
+    }
+  }
+
+  private async getFile(key: string, month: string, render: RenderImage): Promise<VacationSlackImage> {
+    const cached = await this.changes.add(() => this.lookup(key));
     if (cached && cached.expiresAt > this.now()) {
       const reference = await this.files.getReference(cached.fileId);
       if (reference) return reference;
     }
-    if (cached) await this.remove(key, cached);
-    while (this.entries.size >= CACHE_CAPACITY) {
-      const oldest = this.entries.entries().next().value;
-      if (oldest) await this.remove(...oldest);
-    }
 
     const preparationStartedAt = performance.now();
-    const png = await render();
+    let ttl = CACHE_TTL_MS;
+    const png = await render(() => { ttl = PARTIAL_IMAGE_TTL_MS; });
+    await this.changes.add(() => this.reserve(key));
     const uploadStartedAt = performance.now();
-    const fileId = await this.files.upload(month, png);
-    const uploadFinishedAt = performance.now();
-    this.entries.set(key, { fileId, expiresAt: this.now() + CACHE_TTL_MS });
+    let fileId: string;
     try {
-      await this.save();
+      fileId = await this.files.upload(month, png);
     } catch (error) {
-      await this.remove(key, { fileId, expiresAt: 0 }).catch(() => logger.warn("Could not clean up an unrecorded vacation image"));
+      this.reserved--;
+      throw error;
+    }
+    const uploadFinishedAt = performance.now();
+    try {
+      await this.changes.add(() => this.record(key, { fileId, expiresAt: this.now() + ttl }));
+    } catch (error) {
+      await this.files.remove(fileId).catch(() => logger.warn("Could not clean up an unrecorded vacation image"));
       throw error;
     }
     // Slack may not return the full file metadata immediately after completion.
